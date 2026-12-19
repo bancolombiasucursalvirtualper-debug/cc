@@ -18,8 +18,8 @@ const CORS = {
 
 const PORT = process.env.PORT || 3000;
 const TMPDIR = os.tmpdir();
-const KEY = process.env.RELAY_KEY || "";
-const PREVIOUS_KEY = process.env.RELAY_KEY_PREVIOUS || "";
+const KEY = process.env.RELAY_KEY_RENDER || process.env.RELAY_KEY || "";
+const PREVIOUS_KEY = process.env.RELAY_KEY || process.env.RELAY_KEY_PREVIOUS || "";
 const UA = "VLC/3.0.20 LibVLC/3.0.20";
 
 function safeEqual(candidate, expected) {
