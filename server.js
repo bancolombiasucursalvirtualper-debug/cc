@@ -235,19 +235,31 @@ function spawnFf(sid) {
       return;
     }
 
-    // Solo cuentan los fallos consecutivos sin segmentos nuevos.
+    // El cierre provocado por failover no debe reintentar el origen anterior.
+    if (s.switchingSource) {
+      s.switchingSource = false;
+      clearHlsOutput(s);
+      console.warn("[failover] " + sid + " iniciando fuente " + (s.sourceIndex + 1) + "/" + s.candidates.length);
+      setTimeout(() => spawnFf(sid), 150);
+      return;
+    }
+
     if (s.lastGoodSegmentAt && Date.now() - s.lastGoodSegmentAt < 25000) {
       s.restarts = 0;
     }
     s.restarts = (s.restarts || 0) + 1;
-    const maxRestarts = 8;
+
+    // Dos fallos consecutivos del mismo origen disparan el cambio al siguiente.
+    if (s.restarts >= 2 && advanceToNextSource(sid, s.lastError || "FFMPEG_EXIT_" + code)) return;
+
+    const maxRestarts = 4;
     if (s.restarts >= maxRestarts) {
       s.failed = true;
-      console.error("[ffmpeg] " + sid + " detenido tras " + s.restarts + " intentos; codigo=" + code + "; causa=" + (s.lastError || "sin_detalle"));
+      console.error("[ffmpeg] " + sid + " detenido tras " + s.restarts + " intentos; fuentes agotadas; codigo=" + code + "; causa=" + (s.lastError || "sin_detalle"));
       return;
     }
 
-    const delay = Math.min(15000, 1500 * Math.pow(2, s.restarts - 1));
+    const delay = Math.min(8000, 1200 * Math.pow(2, s.restarts - 1));
     console.warn("[ffmpeg] " + sid + " finalizó; codigo=" + code + "; reintento=" + s.restarts + "; causa=" + (s.lastError || "sin_detalle"));
     setTimeout(() => spawnFf(sid), delay);
   });
@@ -281,6 +293,56 @@ function playlistHasFreshSegment(session, maxAgeMs = 20000) {
   return latest > 0 && Date.now() - latest <= maxAgeMs;
 }
 
+function clearHlsOutput(session) {
+  try {
+    for (const name of fs.readdirSync(session.dir)) {
+      if (name === "live.m3u8" || /^seg\d+\.ts$/.test(name)) {
+        try { fs.unlinkSync(path.join(session.dir, name)); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function advanceToNextSource(sid, reason) {
+  const session = sessions.get(sid);
+  if (!session || session.closed || session.switchingSource) return false;
+  if (!Array.isArray(session.candidates) || session.sourceIndex >= session.candidates.length - 1) return false;
+
+  const nextIndex = session.sourceIndex + 1;
+  const next = session.candidates[nextIndex];
+  if (!next || !next.url) return false;
+
+  session.sourceIndex = nextIndex;
+  session.target = next.url;
+  session.headers = next.headers || {};
+  session.switchingSource = true;
+  session.ready = false;
+  session.failed = false;
+  session.restarts = 0;
+  session.lastGoodSegmentAt = 0;
+  session.lastSegmentMtime = 0;
+  session.restartRequested = false;
+  session.lastError = null;
+  session.lastErrorDetail = null;
+
+  console.warn("[failover] " + sid + " cambia a fuente " + (nextIndex + 1) + "/" + session.candidates.length + "; motivo=" + reason);
+  const process = session.ffmpeg;
+  if (process) {
+    try { process.kill("SIGTERM"); } catch {}
+    const forceKill = setTimeout(() => {
+      if (session.ffmpeg === process && session.switchingSource) {
+        try { process.kill("SIGKILL"); } catch {}
+      }
+    }, 4000);
+    if (typeof forceKill.unref === "function") forceKill.unref();
+  } else {
+    session.switchingSource = false;
+    clearHlsOutput(session);
+    setTimeout(() => spawnFf(sid), 100);
+  }
+  return true;
+}
+
 function startSegmentWatchdog(sid) {
   const s = sessions.get(sid);
   if (!s || s.segmentWatchdog) return;
@@ -301,9 +363,10 @@ function startSegmentWatchdog(sid) {
     const reference = s.lastGoodSegmentAt || s.startedAt || Date.now();
     const graceMs = s.ready ? 30000 : 35000;
     if (s.ffmpeg && !s.restartRequested && Date.now() - reference > graceMs) {
-      s.restartRequested = true;
       s.lastError = "HLS_SEGMENT_STALLED";
-      console.warn("[watchdog] " + sid + " lleva demasiado tiempo sin segmentos; reiniciando FFmpeg");
+      if (advanceToNextSource(sid, "HLS_SEGMENT_STALLED")) return;
+      s.restartRequested = true;
+      console.warn("[watchdog] " + sid + " lleva demasiado tiempo sin segmentos; reiniciando última fuente disponible");
       const process = s.ffmpeg;
       try { process.kill("SIGTERM"); } catch {}
       const forceKill = setTimeout(() => {
@@ -317,8 +380,15 @@ function startSegmentWatchdog(sid) {
   if (typeof s.segmentWatchdog.unref === "function") s.segmentWatchdog.unref();
 }
 
-function startSession(target, headers = {}, clientKey = "") {
-  const targetKey = target + "\n" + (headers.userAgent || "") + "\n" + (headers.referer || "");
+function startSession(target, headers = {}, clientKey = "", fallbackSources = []) {
+  const candidates = [{ url: target, headers }, ...fallbackSources]
+    .filter((candidate, index, all) => candidate && candidate.url &&
+      all.findIndex((item) => item.url === candidate.url &&
+        (item.headers?.userAgent || "") === (candidate.headers?.userAgent || "") &&
+        (item.headers?.referer || "") === (candidate.headers?.referer || "")) === index);
+  const targetKey = candidates.map((candidate) =>
+    candidate.url + "\n" + (candidate.headers?.userAgent || "") + "\n" + (candidate.headers?.referer || "")
+  ).join("\n---candidate---");
 
   // Si este usuario cambia de canal/origen, soltar su sesión anterior.
   // Si otros espectadores siguen usándola, no se interrumpe su reproducción.
@@ -365,10 +435,11 @@ function startSession(target, headers = {}, clientKey = "") {
   fs.mkdirSync(dir, { recursive: true });
   const now = Date.now();
   sessions.set(sid, {
-    dir, target, targetKey, headers,
+    dir, target, targetKey, headers, candidates, sourceIndex: 0,
     startedAt: now, lastAccess: now,
     closed: false, failed: false, ready: false, restarts: 0,
     lastGoodSegmentAt: 0, lastSegmentMtime: 0, restartRequested: false,
+    switchingSource: false,
     clients: new Set(clientKey ? [clientKey] : []),
   });
   byTarget.set(targetKey, sid);
@@ -503,6 +574,8 @@ const server = http.createServer(async (req, res) => {
       return {
         sid,
         upstreamHost,
+        sourceNumber: (x.sourceIndex || 0) + 1,
+        sourceCount: Array.isArray(x.candidates) ? x.candidates.length : 1,
         restarts: x.restarts || 0,
         error: x.lastError || null,
         detail: x.lastErrorDetail || null,
@@ -533,24 +606,52 @@ const server = http.createServer(async (req, res) => {
         res.end(error.statusCode === 413 ? "Cuerpo demasiado grande" : "JSON inválido");
         return;
       }
-      const u = body && typeof body.u === "string" ? body.u : "";
-      let requestHeaders;
-      try { requestHeaders = parseInputHeaders(body && body.headers); }
-      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
       const clientKey = body && body.clientKey !== undefined ? body.clientKey : "";
       if (clientKey && (typeof clientKey !== "string" || !/^[a-f0-9]{64}$/i.test(clientKey))) {
         res.writeHead(400, CORS);
         res.end("Identificador de sesión inválido");
         return;
       }
-      let parsed;
-      try { parsed = new URL(u); } catch {}
-      if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
+
+      const rawSources = Array.isArray(body && body.sources)
+        ? body.sources
+        : [{ u: body && body.u, headers: body && body.headers }];
+      if (!rawSources.length || rawSources.length > 12) {
         res.writeHead(400, CORS);
-        res.end(JSON.stringify({ error: "URL http/https requerida" }));
+        res.end(JSON.stringify({ error: "Se requiere entre 1 y 12 fuentes válidas" }));
         return;
       }
-      const sid = startSession(parsed.href, requestHeaders, clientKey);
+
+      const candidates = [];
+      const seenCandidates = new Set();
+      for (const item of rawSources) {
+        const u = item && typeof item.u === "string" ? item.u : "";
+        let parsed;
+        try { parsed = new URL(u); } catch {}
+        if (!parsed || !["http:", "https:"].includes(parsed.protocol)) continue;
+
+        let requestHeaders;
+        try { requestHeaders = parseInputHeaders(item && item.headers); }
+        catch (error) {
+          res.writeHead(error.statusCode || 400, CORS);
+          res.end(error.message || "Encabezados inválidos");
+          return;
+        }
+
+        const candidateKey = parsed.href + "\n" + (requestHeaders.userAgent || "") + "\n" + (requestHeaders.referer || "");
+        if (!seenCandidates.has(candidateKey)) {
+          seenCandidates.add(candidateKey);
+          candidates.push({ url: parsed.href, headers: requestHeaders });
+        }
+      }
+      if (!candidates.length) {
+        res.writeHead(400, CORS);
+        res.end(JSON.stringify({ error: "Ninguna fuente usa una URL http/https válida" }));
+        return;
+      }
+
+      const first = candidates[0];
+      const sid = startSession(first.url, first.headers, clientKey, candidates.slice(1));
       const session = sessions.get(sid);
       if (!session) {
         res.writeHead(502, { ...CORS, "content-type": "application/json" });
