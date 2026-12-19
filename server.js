@@ -255,9 +255,6 @@ function waitForFile(filePath, timeout = 15000) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const check = () => {
-      if (session && session.failed) {
-        return reject(new Error(session.lastError || "FFMPEG_SOURCE_FAILED"));
-      }
       try {
         if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return resolve();
       } catch {}
@@ -398,7 +395,8 @@ const server = http.createServer(async (req, res) => {
         res.end(error.statusCode === 413 ? "Cuerpo demasiado grande" : "JSON inválido");
         return;
       }
-      const u = body && typeof body.u === "string" ? body.u : "";\n      let requestHeaders;\n      try { requestHeaders = parseInputHeaders(body && body.headers); }\n      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
+      const u = body && typeof body.u === "string" ? body.u : "";
+      let requestHeaders;\n      try { requestHeaders = parseInputHeaders(body && body.headers); }\n      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
       let parsed;
       try { parsed = new URL(u); } catch {}
       if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
