@@ -321,6 +321,7 @@ function advanceToNextSource(sid, reason) {
   session.restarts = 0;
   session.lastGoodSegmentAt = 0;
   session.lastSegmentMtime = 0;
+  session.startedAt = Date.now();
   session.restartRequested = false;
   session.lastError = null;
   session.lastErrorDetail = null;
@@ -361,7 +362,7 @@ function startSegmentWatchdog(sid) {
     }
 
     const reference = s.lastGoodSegmentAt || s.startedAt || Date.now();
-    const graceMs = s.ready ? 30000 : 35000;
+    const graceMs = s.ready ? 20000 : 15000;
     if (s.ffmpeg && !s.restartRequested && Date.now() - reference > graceMs) {
       s.lastError = "HLS_SEGMENT_STALLED";
       if (advanceToNextSource(sid, "HLS_SEGMENT_STALLED")) return;
