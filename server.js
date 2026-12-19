@@ -135,11 +135,12 @@ function cleanup(sid) {
   const s = sessions.get(sid);
   if (!s) return;
   s.closed = true;
-  try { s.ffmpeg.kill("SIGKILL"); } catch {}
+  if (s.segmentWatchdog) clearInterval(s.segmentWatchdog);
+  try { s.ffmpeg && s.ffmpeg.kill("SIGKILL"); } catch {}
   try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch {}
   sessions.delete(sid);
   if (byTarget.get(s.targetKey) === sid) byTarget.delete(s.targetKey);
-  console.log(`[cleanup] sesión ${sid} eliminada`);
+  console.log("[cleanup] sesión " + sid + " eliminada");
 }
 
 setInterval(() => {
@@ -152,37 +153,39 @@ function spawnFf(sid) {
   if (!s || s.closed || s.failed) return;
   const outPath = path.join(s.dir, "live.m3u8");
 
-  // Un reinicio debe empezar con un manifiesto nuevo, nunca con archivos de la sesión anterior.
-  try {
-    for (const name of fs.readdirSync(s.dir)) {
-      if (name === "live.m3u8" || /^seg\d+\.ts$/.test(name)) {
-        fs.rmSync(path.join(s.dir, name), { force: true });
-      }
-    }
-  } catch {}
-
+  // No borrar el manifiesto ni los segmentos en un reinicio:
+  // el reproductor sigue leyendo la misma lista mientras FFmpeg reconecta.
   const args = [
     "-hide_banner", "-loglevel", "warning",
     "-y", "-nostdin",
     "-user_agent", s.headers.userAgent || UA,
     ...(s.headers.referer ? ["-referer", s.headers.referer] : []),
-    "-reconnect", "1", "-reconnect_streamed", "1",
-    "-reconnect_delay_max", "5",
-    "-rw_timeout", "15000000",
+    "-reconnect", "1",
+    "-reconnect_at_eof", "1",
+    "-reconnect_on_network_error", "1",
+    "-reconnect_on_http_error", "429,5xx",
+    "-reconnect_streamed", "1",
+    "-reconnect_delay_max", "8",
+    "-reconnect_max_retries", "20",
+    "-reconnect_delay_total_max", "120",
+    "-rw_timeout", "30000000",
     "-fflags", "+genpts+discardcorrupt",
     "-i", s.target,
     "-map", "0:v:0?", "-map", "0:a:0?",
     "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+    "-threads", "1", "-filter_threads", "1",
     "-vf", "scale=-2:'min(720,ih)'", "-b:v", "1200k", "-maxrate", "1500k", "-bufsize", "3000k",
     "-g", "50", "-sc_threshold", "0",
     "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-    "-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
-    "-hls_flags", "delete_segments+append_list+omit_endlist",
-    "-hls_segment_filename", path.join(s.dir, "seg%05d.ts"),
+    "-f", "hls", "-hls_time", "2", "-hls_list_size", "8",
+    "-hls_delete_threshold", "6",
+    "-hls_flags", "delete_segments+append_list+omit_endlist+discont_start",
+    "-hls_segment_filename", path.join(s.dir, "seg%09d.ts"),
     outPath,
   ];
   const ff = spawn("ffmpeg", args);
   s.ffmpeg = ff;
+  s.restartRequested = false;
   s.lastError = null;
   s.lastLoggedError = null;
 
@@ -193,68 +196,113 @@ function spawnFf(sid) {
       s.lastError = classifyFfmpegError(message);
       if (s.lastLoggedError !== s.lastError) {
         s.lastLoggedError = s.lastError;
-        console.warn(`[ffmpeg] ${sid} ${s.lastError}`);
+        console.warn("[ffmpeg] " + sid + " " + s.lastError);
       }
     }
   });
 
   ff.on("error", (error) => {
-    s.lastError = error && error.code ? `FFMPEG_PROCESS_${error.code}` : "FFMPEG_PROCESS_ERROR";
-    console.error(`[ffmpeg] ${sid} ${s.lastError}`);
+    s.lastError = error && error.code ? "FFMPEG_PROCESS_" + error.code : "FFMPEG_PROCESS_ERROR";
+    console.error("[ffmpeg] " + sid + " " + s.lastError);
   });
 
   ff.on("close", (code) => {
     if (s.closed) return;
     s.ffmpeg = null;
+    s.restartRequested = false;
     if (Date.now() - s.lastAccess >= IDLE_MS) {
       cleanup(sid);
       return;
     }
 
+    // Solo cuentan los fallos consecutivos sin segmentos nuevos.
+    if (s.lastGoodSegmentAt && Date.now() - s.lastGoodSegmentAt < 25000) {
+      s.restarts = 0;
+    }
     s.restarts = (s.restarts || 0) + 1;
-    const maxRestarts = 4;
+    const maxRestarts = 8;
     if (s.restarts >= maxRestarts) {
       s.failed = true;
-      console.error(`[ffmpeg] ${sid} detenido tras ${s.restarts} intentos; codigo=${code}; causa=${s.lastError || "sin_detalle"}`);
+      console.error("[ffmpeg] " + sid + " detenido tras " + s.restarts + " intentos; codigo=" + code + "; causa=" + (s.lastError || "sin_detalle"));
       return;
     }
 
-    console.warn(`[ffmpeg] ${sid} finalizó; codigo=${code}; reintento=${s.restarts}; causa=${s.lastError || "sin_detalle"}`);
-    setTimeout(() => spawnFf(sid), Math.min(8000, 1000 * s.restarts));
+    const delay = Math.min(15000, 1500 * Math.pow(2, s.restarts - 1));
+    console.warn("[ffmpeg] " + sid + " finalizó; codigo=" + code + "; reintento=" + s.restarts + "; causa=" + (s.lastError || "sin_detalle"));
+    setTimeout(() => spawnFf(sid), delay);
   });
 }
 
-
-function playlistHasFreshSegment(session, maxAgeMs = 20000) {
+function latestHlsSegmentMtime(session) {
   try {
     const playlistPath = path.join(session.dir, "live.m3u8");
-    if (!fs.existsSync(playlistPath)) return false;
-    const manifest = fs.readFileSync(playlistPath, "utf8");
-    const lines = manifest.split(/\r?\n/).map((line) => line.trim());
-    if (lines[0] !== "#EXTM3U" || !lines.some((line) => line.startsWith("#EXTINF:"))) return false;
-    const now = Date.now();
+    if (!fs.existsSync(playlistPath)) return 0;
+    const lines = fs.readFileSync(playlistPath, "utf8").split(/\r?\n/).map((line) => line.trim());
+    if (lines[0] !== "#EXTM3U") return 0;
     const root = path.resolve(session.dir) + path.sep;
-    return lines.some((name) => {
-      if (!name || name.startsWith("#") || name.includes("/") || name.includes("\\") || name === "." || name === "..") return false;
+    let latest = 0;
+    for (const name of lines) {
+      if (!name || name.startsWith("#") || name.includes("/") || name.includes("\\") || name === "." || name === "..") continue;
       const segmentPath = path.resolve(session.dir, name);
-      if (!segmentPath.startsWith(root)) return false;
-      const stat = fs.statSync(segmentPath);
-      return stat.isFile() && stat.size > 0 && now - stat.mtimeMs <= maxAgeMs;
-    });
+      if (!segmentPath.startsWith(root)) continue;
+      try {
+        const stat = fs.statSync(segmentPath);
+        if (stat.isFile() && stat.size > 0) latest = Math.max(latest, stat.mtimeMs);
+      } catch {}
+    }
+    return latest;
   } catch {
-    return false;
+    return 0;
   }
 }
 
+function playlistHasFreshSegment(session, maxAgeMs = 20000) {
+  const latest = latestHlsSegmentMtime(session);
+  return latest > 0 && Date.now() - latest <= maxAgeMs;
+}
+
+function startSegmentWatchdog(sid) {
+  const s = sessions.get(sid);
+  if (!s || s.segmentWatchdog) return;
+  s.segmentWatchdog = setInterval(() => {
+    if (s.closed || !sessions.has(sid)) {
+      clearInterval(s.segmentWatchdog);
+      return;
+    }
+
+    const latest = latestHlsSegmentMtime(s);
+    if (latest > (s.lastSegmentMtime || 0)) {
+      s.lastSegmentMtime = latest;
+      s.lastGoodSegmentAt = Date.now();
+      s.restarts = 0;
+      s.restartRequested = false;
+    }
+
+    const reference = s.lastGoodSegmentAt || s.startedAt || Date.now();
+    const graceMs = s.ready ? 30000 : 35000;
+    if (s.ffmpeg && !s.restartRequested && Date.now() - reference > graceMs) {
+      s.restartRequested = true;
+      s.lastError = "HLS_SEGMENT_STALLED";
+      console.warn("[watchdog] " + sid + " lleva demasiado tiempo sin segmentos; reiniciando FFmpeg");
+      const process = s.ffmpeg;
+      try { process.kill("SIGTERM"); } catch {}
+      const forceKill = setTimeout(() => {
+        if (s.ffmpeg === process && s.restartRequested) {
+          try { process.kill("SIGKILL"); } catch {}
+        }
+      }, 5000);
+      if (typeof forceKill.unref === "function") forceKill.unref();
+    }
+  }, 5000);
+  if (typeof s.segmentWatchdog.unref === "function") s.segmentWatchdog.unref();
+}
+
 function startSession(target, headers = {}) {
-  const targetKey = target + "\\n" + (headers.userAgent || "") + "\\n" + (headers.referer || "");
+  const targetKey = target + "\n" + (headers.userAgent || "") + "\n" + (headers.referer || "");
   const existing = byTarget.get(targetKey);
   if (existing && sessions.has(existing)) {
     const current = sessions.get(existing);
     const ageMs = Date.now() - (current.startedAt || 0);
-
-    // Compartir solo una sesión que ya esté transmitiendo segmentos recientes.
-    // Durante el arranque se permite compartirla hasta el mismo límite que espera /start.
     const readyAndFresh = current.ready && playlistHasFreshSegment(current);
     const stillStarting = !current.ready && !current.failed && !current.closed &&
       current.ffmpeg && ageMs < 33000;
@@ -264,25 +312,26 @@ function startSession(target, headers = {}) {
       return existing;
     }
 
-    // Sesión detenida, colgada o sin segmentos nuevos: descartarla antes de reintentar.
-    console.warn(`[session] reemplazando sesión obsoleta ${existing}; lista_fresca=${readyAndFresh}; edad_ms=${ageMs}`);
+    console.warn("[session] reemplazando sesión obsoleta " + existing + "; lista_fresca=" + readyAndFresh + "; edad_ms=" + ageMs);
     cleanup(existing);
   }
 
   const sid = randomUUID();
-  const dir = path.join(TMPDIR, `hls_${sid}`);
+  const dir = path.join(TMPDIR, "hls_" + sid);
   fs.mkdirSync(dir, { recursive: true });
   const now = Date.now();
   sessions.set(sid, {
     dir, target, targetKey, headers,
     startedAt: now, lastAccess: now,
     closed: false, failed: false, ready: false, restarts: 0,
+    lastGoodSegmentAt: 0, lastSegmentMtime: 0, restartRequested: false,
   });
   byTarget.set(targetKey, sid);
   spawnFf(sid);
+  startSegmentWatchdog(sid);
   let host = "origen desconocido";
   try { host = new URL(target).hostname; } catch {}
-  console.log(`[session] iniciada ${sid} para ${host}; encabezados=${Boolean(headers.userAgent || headers.referer)}`);
+  console.log("[session] iniciada " + sid + " para " + host + "; encabezados=" + Boolean(headers.userAgent || headers.referer));
   return sid;
 }
 
@@ -452,6 +501,8 @@ const server = http.createServer(async (req, res) => {
       try {
         await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
         session.ready = true;
+        session.lastSegmentMtime = latestHlsSegmentMtime(session);
+        session.lastGoodSegmentAt = Date.now();
       } catch (error) {
         const reason = session.lastError || (error && error.message) || "HLS_NOT_READY";
         console.warn(`[session] ${sid} no produjo HLS; causa=${reason}; se descarta para el próximo intento`);
@@ -522,7 +573,12 @@ const server = http.createServer(async (req, res) => {
       const ct = file.endsWith(".m3u8")
         ? "application/vnd.apple.mpegurl"
         : "video/mp2t";
-      res.writeHead(200, { ...CORS, "content-type": ct, "access-control-expose-headers": "*" });
+      res.writeHead(200, {
+        ...CORS,
+        "content-type": ct,
+        "access-control-expose-headers": "*",
+        "cache-control": file.endsWith(".m3u8") ? "no-store, no-cache, must-revalidate" : "public, max-age=30",
+      });
       res.end(data);
     } catch (e) {
       res.writeHead(502, CORS);
