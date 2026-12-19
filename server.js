@@ -129,6 +129,7 @@ async function readJsonBody(req, maxBytes = 65536) {
 // Sesiones activas: sid → { dir, ffmpeg, lastAccess, target }
 const sessions = new Map();
 const byTarget = new Map(); // url → sid (un solo ffmpeg por canal, lo comparten todos)
+const byClient = new Map(); // usuario → sesión HLS activa en su navegador
 const IDLE_MS = Number(process.env.IDLE_MS || 120000); // 2 min sin espectadores
 
 function cleanup(sid) {
@@ -140,6 +141,9 @@ function cleanup(sid) {
   try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch {}
   sessions.delete(sid);
   if (byTarget.get(s.targetKey) === sid) byTarget.delete(s.targetKey);
+  for (const [clientKey, mappedSid] of byClient) {
+    if (mappedSid === sid) byClient.delete(clientKey);
+  }
   console.log("[cleanup] sesión " + sid + " eliminada");
 }
 
@@ -297,8 +301,27 @@ function startSegmentWatchdog(sid) {
   if (typeof s.segmentWatchdog.unref === "function") s.segmentWatchdog.unref();
 }
 
-function startSession(target, headers = {}) {
+function startSession(target, headers = {}, clientKey = "") {
   const targetKey = target + "\n" + (headers.userAgent || "") + "\n" + (headers.referer || "");
+
+  // Si este usuario cambia de canal/origen, soltar su sesión anterior.
+  // Si otros espectadores siguen usándola, no se interrumpe su reproducción.
+  if (clientKey) {
+    const previousSid = byClient.get(clientKey);
+    if (previousSid && sessions.has(previousSid)) {
+      const previous = sessions.get(previousSid);
+      if (previous && previous.targetKey !== targetKey) {
+        byClient.delete(clientKey);
+        if (previous.clients instanceof Set) {
+          previous.clients.delete(clientKey);
+          if (previous.clients.size === 0) cleanup(previousSid);
+        } else {
+          cleanup(previousSid);
+        }
+      }
+    }
+  }
+
   const existing = byTarget.get(targetKey);
   if (existing && sessions.has(existing)) {
     const current = sessions.get(existing);
@@ -309,6 +332,11 @@ function startSession(target, headers = {}) {
 
     if (readyAndFresh || stillStarting) {
       current.lastAccess = Date.now();
+      if (clientKey) {
+        if (!(current.clients instanceof Set)) current.clients = new Set();
+        current.clients.add(clientKey);
+        byClient.set(clientKey, existing);
+      }
       return existing;
     }
 
@@ -325,8 +353,10 @@ function startSession(target, headers = {}) {
     startedAt: now, lastAccess: now,
     closed: false, failed: false, ready: false, restarts: 0,
     lastGoodSegmentAt: 0, lastSegmentMtime: 0, restartRequested: false,
+    clients: new Set(clientKey ? [clientKey] : []),
   });
   byTarget.set(targetKey, sid);
+  if (clientKey) byClient.set(clientKey, sid);
   spawnFf(sid);
   startSegmentWatchdog(sid);
   let host = "origen desconocido";
@@ -484,6 +514,12 @@ const server = http.createServer(async (req, res) => {
       let requestHeaders;
       try { requestHeaders = parseInputHeaders(body && body.headers); }
       catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
+      const clientKey = body && body.clientKey !== undefined ? body.clientKey : "";
+      if (clientKey && (typeof clientKey !== "string" || !/^[a-f0-9]{64}$/i.test(clientKey))) {
+        res.writeHead(400, CORS);
+        res.end("Identificador de sesión inválido");
+        return;
+      }
       let parsed;
       try { parsed = new URL(u); } catch {}
       if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
@@ -491,7 +527,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: "URL http/https requerida" }));
         return;
       }
-      const sid = startSession(parsed.href, requestHeaders);
+      const sid = startSession(parsed.href, requestHeaders, clientKey);
       const session = sessions.get(sid);
       if (!session) {
         res.writeHead(502, { ...CORS, "content-type": "application/json" });
