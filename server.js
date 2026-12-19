@@ -182,8 +182,6 @@ function spawnFf(sid) {
     "-reconnect_on_http_error", "429,5xx",
     "-reconnect_streamed", "1",
     "-reconnect_delay_max", "8",
-    "-reconnect_max_retries", "20",
-    "-reconnect_delay_total_max", "120",
     "-rw_timeout", "30000000",
     "-fflags", "+genpts+discardcorrupt",
     "-i", s.target,
@@ -650,6 +648,18 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(400, CORS);
   res.end("Usa /play/winsport.m3u8, /play/local1.m3u8 o /play/local2.m3u8");
+});
+
+const versionCheck = spawn("ffmpeg", ["-hide_banner", "-version"]);
+let versionFirstLine = "";
+versionCheck.stdout.on("data", (data) => {
+  if (!versionFirstLine) versionFirstLine = data.toString().split(/\\r?\\n/)[0].trim();
+});
+versionCheck.on("close", () => {
+  console.log("[ffmpeg] versión instalada: " + (versionFirstLine || "no disponible"));
+});
+versionCheck.on("error", () => {
+  console.error("[ffmpeg] no se pudo ejecutar ffmpeg -version");
 });
 
 server.listen(PORT, () => console.log(`Proxy HLS corriendo en puerto ${PORT}`));
