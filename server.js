@@ -54,7 +54,7 @@ function requireRelayAuth(req, res) {
 function safeInputHeader(value, maxLength = 500) {
   if (typeof value !== "string") return undefined;
   const clean = value.trim();
-  if (!clean || clean.length > maxLength || /[\\r\\n\\u0000-\\u001f\\u007f]/.test(clean)) return undefined;
+  if (!clean || clean.length > maxLength || /[\r\n\u0000-\u001f\u007f]/.test(clean)) return undefined;
   return clean;
 }
 
@@ -96,7 +96,7 @@ function classifyFfmpegError(value) {
   if (/http error 401|401 unauthorized|http error 403|403 forbidden/.test(message)) return "UPSTREAM_HTTP_403";
   if (/http error 404|404 not found/.test(message)) return "UPSTREAM_HTTP_404";
   if (/http error 429|429 too many/.test(message)) return "UPSTREAM_HTTP_429";
-  if (/http error 5\\d\\d|server returned 5\\d\\d/.test(message)) return "UPSTREAM_HTTP_5XX";
+  if (/http error 5\d\d|server returned 5\d\d/.test(message)) return "UPSTREAM_HTTP_5XX";
   if (/connection refused/.test(message)) return "UPSTREAM_CONNECTION_REFUSED";
   if (/timed out|timeout/.test(message)) return "UPSTREAM_TIMEOUT";
   if (/could not resolve|name or service not known/.test(message)) return "UPSTREAM_DNS_ERROR";
@@ -155,7 +155,7 @@ function spawnFf(sid) {
   // Un reinicio debe empezar con un manifiesto nuevo, nunca con archivos de la sesión anterior.
   try {
     for (const name of fs.readdirSync(s.dir)) {
-      if (name === "live.m3u8" || /^seg\\d+\\.ts$/.test(name)) {
+      if (name === "live.m3u8" || /^seg\d+\.ts$/.test(name)) {
         fs.rmSync(path.join(s.dir, name), { force: true });
       }
     }
@@ -276,6 +276,9 @@ function waitForPlaylist(filePath, timeout = 30000, session = null) {
     const start = Date.now();
     const dir = path.dirname(filePath);
     const check = () => {
+      if (session && session.failed) {
+        return reject(new Error(session.lastError || "FFMPEG_SOURCE_FAILED"));
+      }
       try {
         if (fs.existsSync(filePath)) {
           const manifest = fs.readFileSync(filePath, "utf8");
@@ -351,7 +354,9 @@ const server = http.createServer(async (req, res) => {
     if (!target) { res.writeHead(404, CORS); res.end("Canal no encontrado"); return; }
     const sid = startSession(target);
     try {
-      const session = sessions.get(sid);\n      if (!session) throw new Error("Sesión de retransmisión no disponible");\n      await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
+      const session = sessions.get(sid);
+      if (!session) throw new Error("Sesión de retransmisión no disponible");
+      await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
       res.writeHead(302, { ...CORS, location: `/hls/${sid}/live.m3u8` });
       res.end();
     } catch {
