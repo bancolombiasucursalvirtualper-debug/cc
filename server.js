@@ -396,7 +396,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const u = body && typeof body.u === "string" ? body.u : "";
-      let requestHeaders;\n      try { requestHeaders = parseInputHeaders(body && body.headers); }\n      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
+      let requestHeaders;
+      try { requestHeaders = parseInputHeaders(body && body.headers); }
+      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
       let parsed;
       try { parsed = new URL(u); } catch {}
       if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
