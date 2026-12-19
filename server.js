@@ -51,6 +51,60 @@ function requireRelayAuth(req, res) {
   return true;
 }
 
+function safeInputHeader(value, maxLength = 500) {
+  if (typeof value !== "string") return undefined;
+  const clean = value.trim();
+  if (!clean || clean.length > maxLength || /[\\r\\n\\u0000-\\u001f\\u007f]/.test(clean)) return undefined;
+  return clean;
+}
+
+function parseInputHeaders(value) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    const error = new Error("Encabezados de origen inválidos");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const userAgent = safeInputHeader(value.userAgent);
+  const referer = safeInputHeader(value.referer);
+  if (value.userAgent !== undefined && !userAgent) {
+    const error = new Error("User-Agent de origen inválido");
+    error.statusCode = 400;
+    throw error;
+  }
+  if (value.referer !== undefined && !referer) {
+    const error = new Error("Referer de origen inválido");
+    error.statusCode = 400;
+    throw error;
+  }
+  if (referer) {
+    let parsed;
+    try { parsed = new URL(referer); } catch {}
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
+      const error = new Error("Referer debe usar http o https");
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  return { userAgent, referer };
+}
+
+function classifyFfmpegError(value) {
+  const message = String(value || "").toLowerCase();
+  if (/http error 401|401 unauthorized|http error 403|403 forbidden/.test(message)) return "UPSTREAM_HTTP_403";
+  if (/http error 404|404 not found/.test(message)) return "UPSTREAM_HTTP_404";
+  if (/http error 429|429 too many/.test(message)) return "UPSTREAM_HTTP_429";
+  if (/http error 5\\d\\d|server returned 5\\d\\d/.test(message)) return "UPSTREAM_HTTP_5XX";
+  if (/connection refused/.test(message)) return "UPSTREAM_CONNECTION_REFUSED";
+  if (/timed out|timeout/.test(message)) return "UPSTREAM_TIMEOUT";
+  if (/could not resolve|name or service not known/.test(message)) return "UPSTREAM_DNS_ERROR";
+  if (/invalid data found|could not find codec parameters|matches no streams/.test(message)) return "UNSUPPORTED_OR_INVALID_MEDIA";
+  if (/permission denied|access denied/.test(message)) return "UPSTREAM_ACCESS_DENIED";
+  return "FFMPEG_INPUT_ERROR";
+}
+
 async function readJsonBody(req, maxBytes = 65536) {
   const chunks = [];
   let size = 0;
@@ -84,7 +138,7 @@ function cleanup(sid) {
   try { s.ffmpeg.kill("SIGKILL"); } catch {}
   try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch {}
   sessions.delete(sid);
-  if (byTarget.get(s.target) === sid) byTarget.delete(s.target);
+  if (byTarget.get(s.targetKey) === sid) byTarget.delete(s.targetKey);
   console.log(`[cleanup] sesión ${sid} eliminada`);
 }
 
@@ -95,15 +149,26 @@ setInterval(() => {
 
 function spawnFf(sid) {
   const s = sessions.get(sid);
-  if (!s || s.closed) return;
+  if (!s || s.closed || s.failed) return;
   const outPath = path.join(s.dir, "live.m3u8");
-  // Igual que VLC: se presenta como VLC, reconecta solo y convierte cualquier
-  // códec (MPEG-2, HEVC, AC3...) a H.264/AAC que el navegador sí entiende.
-  const ff = spawn("ffmpeg", [
+
+  // Un reinicio debe empezar con un manifiesto nuevo, nunca con archivos de la sesión anterior.
+  try {
+    for (const name of fs.readdirSync(s.dir)) {
+      if (name === "live.m3u8" || /^seg\\d+\\.ts$/.test(name)) {
+        fs.rmSync(path.join(s.dir, name), { force: true });
+      }
+    }
+  } catch {}
+
+  const args = [
     "-hide_banner", "-loglevel", "warning",
-    "-user_agent", UA,
+    "-y", "-nostdin",
+    "-user_agent", s.headers.userAgent || UA,
+    ...(s.headers.referer ? ["-referer", s.headers.referer] : []),
     "-reconnect", "1", "-reconnect_streamed", "1",
     "-reconnect_delay_max", "5",
+    "-rw_timeout", "15000000",
     "-fflags", "+genpts+discardcorrupt",
     "-i", s.target,
     "-map", "0:v:0?", "-map", "0:a:0?",
@@ -115,42 +180,74 @@ function spawnFf(sid) {
     "-hls_flags", "delete_segments+append_list+omit_endlist",
     "-hls_segment_filename", path.join(s.dir, "seg%05d.ts"),
     outPath,
-  ]);
+  ];
+  const ff = spawn("ffmpeg", args);
   s.ffmpeg = ff;
-  ff.stderr.on("data", d => {
-    // Do not echo FFmpeg output: upstream URLs may contain private tokens.
-    const message = d.toString().toLowerCase();
-    if (/error|failed|invalid|unable/.test(message)) {
-      s.lastError = "FFmpeg reportó un error; detalle oculto por seguridad";
+  s.lastError = null;
+  s.lastLoggedError = null;
+
+  ff.stderr.on("data", (data) => {
+    // Guardar solo una categoría de error: nunca registrar URLs, query strings ni tokens.
+    const message = data.toString();
+    if (/error|failed|invalid|unable|403|404|429|timed out|refused|denied/i.test(message)) {
+      s.lastError = classifyFfmpegError(message);
+      if (s.lastLoggedError !== s.lastError) {
+        s.lastLoggedError = s.lastError;
+        console.warn(`[ffmpeg] ${sid} ${s.lastError}`);
+      }
     }
   });
-  ff.on("error", e => { s.log = "ffmpeg no instalado o falló: " + e.message; console.error(`[ffmpeg error] ${e.message}`); });
-  ff.on("close", code => {
-    // Se cayó la señal: si alguien sigue mirando, la volvemos a prender.
+
+  ff.on("error", (error) => {
+    s.lastError = error && error.code ? `FFMPEG_PROCESS_${error.code}` : "FFMPEG_PROCESS_ERROR";
+    console.error(`[ffmpeg] ${sid} ${s.lastError}`);
+  });
+
+  ff.on("close", (code) => {
     if (s.closed) return;
-    if (Date.now() - s.lastAccess < IDLE_MS) {
-      s.restarts = (s.restarts || 0) + 1;
-      console.log(`[ffmpeg] ${sid} cayó (${code}), reintento #${s.restarts}`);
-      setTimeout(() => spawnFf(sid), Math.min(10000, 1000 * s.restarts));
-    } else cleanup(sid);
+    s.ffmpeg = null;
+    if (Date.now() - s.lastAccess >= IDLE_MS) {
+      cleanup(sid);
+      return;
+    }
+
+    s.restarts = (s.restarts || 0) + 1;
+    const maxRestarts = 4;
+    if (s.restarts >= maxRestarts) {
+      s.failed = true;
+      console.error(`[ffmpeg] ${sid} detenido tras ${s.restarts} intentos; codigo=${code}; causa=${s.lastError || "sin_detalle"}`);
+      return;
+    }
+
+    console.warn(`[ffmpeg] ${sid} finalizó; codigo=${code}; reintento=${s.restarts}; causa=${s.lastError || "sin_detalle"}`);
+    setTimeout(() => spawnFf(sid), Math.min(8000, 1000 * s.restarts));
   });
 }
 
-function startSession(target) {
-  const existing = byTarget.get(target);
+function startSession(target, headers = {}) {
+  const targetKey = target + "\\n" + (headers.userAgent || "") + "\\n" + (headers.referer || "");
+  const existing = byTarget.get(targetKey);
   if (existing && sessions.has(existing)) {
-    sessions.get(existing).lastAccess = Date.now();
-    return existing;
+    const current = sessions.get(existing);
+    if (!current.failed) {
+      current.lastAccess = Date.now();
+      return existing;
+    }
+    cleanup(existing);
   }
+
   const sid = randomUUID();
   const dir = path.join(TMPDIR, `hls_${sid}`);
   fs.mkdirSync(dir, { recursive: true });
-  sessions.set(sid, { dir, target, lastAccess: Date.now(), closed: false });
-  byTarget.set(target, sid);
+  sessions.set(sid, {
+    dir, target, targetKey, headers,
+    lastAccess: Date.now(), closed: false, failed: false, restarts: 0,
+  });
+  byTarget.set(targetKey, sid);
   spawnFf(sid);
   let host = "origen desconocido";
   try { host = new URL(target).hostname; } catch {}
-  console.log(`[session] iniciada ${sid} para ${host}`);
+  console.log(`[session] iniciada ${sid} para ${host}; encabezados=${Boolean(headers.userAgent || headers.referer)}`);
   return sid;
 }
 
@@ -158,6 +255,9 @@ function waitForFile(filePath, timeout = 15000) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const check = () => {
+      if (session && session.failed) {
+        return reject(new Error(session.lastError || "FFMPEG_SOURCE_FAILED"));
+      }
       try {
         if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return resolve();
       } catch {}
@@ -171,7 +271,7 @@ function waitForFile(filePath, timeout = 15000) {
 // No anunciar HLS listo solo porque FFmpeg creó el archivo: puede estar vacío,
 // truncado o todavía no tener segmentos. Esperar una lista completa y al menos
 // un segmento real evita devolver manifiestos que el reproductor no puede usar.
-function waitForPlaylist(filePath, timeout = 30000) {
+function waitForPlaylist(filePath, timeout = 30000, session = null) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const dir = path.dirname(filePath);
@@ -251,7 +351,7 @@ const server = http.createServer(async (req, res) => {
     if (!target) { res.writeHead(404, CORS); res.end("Canal no encontrado"); return; }
     const sid = startSession(target);
     try {
-      await waitForPlaylist(path.join(sessions.get(sid).dir, "live.m3u8"), 35000);
+      const session = sessions.get(sid);\n      if (!session) throw new Error("Sesión de retransmisión no disponible");\n      await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
       res.writeHead(302, { ...CORS, location: `/hls/${sid}/live.m3u8` });
       res.end();
     } catch {
@@ -293,7 +393,7 @@ const server = http.createServer(async (req, res) => {
         res.end(error.statusCode === 413 ? "Cuerpo demasiado grande" : "JSON inválido");
         return;
       }
-      const u = body && typeof body.u === "string" ? body.u : "";
+      const u = body && typeof body.u === "string" ? body.u : "";\n      let requestHeaders;\n      try { requestHeaders = parseInputHeaders(body && body.headers); }\n      catch (error) { res.writeHead(error.statusCode || 400, CORS); res.end(error.message || "Encabezados inválidos"); return; }
       let parsed;
       try { parsed = new URL(u); } catch {}
       if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
@@ -301,7 +401,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: "URL http/https requerida" }));
         return;
       }
-      const sid = startSession(parsed.href);
+      const sid = startSession(parsed.href, requestHeaders);
       const session = sessions.get(sid);
       if (!session) {
         res.writeHead(502, { ...CORS, "content-type": "application/json" });
@@ -309,7 +409,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       try {
-        await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000);
+        await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
       } catch {
         res.writeHead(502, { ...CORS, "content-type": "application/json" });
         res.end(JSON.stringify({ error: "La fuente no entregó una lista HLS con segmentos reproducibles" }));
