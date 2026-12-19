@@ -230,12 +230,12 @@ function playlistHasFreshSegment(session, maxAgeMs = 20000) {
     const playlistPath = path.join(session.dir, "live.m3u8");
     if (!fs.existsSync(playlistPath)) return false;
     const manifest = fs.readFileSync(playlistPath, "utf8");
-    const lines = manifest.split(/\\r?\\n/).map((line) => line.trim());
+    const lines = manifest.split(/\r?\n/).map((line) => line.trim());
     if (lines[0] !== "#EXTM3U" || !lines.some((line) => line.startsWith("#EXTINF:"))) return false;
     const now = Date.now();
     const root = path.resolve(session.dir) + path.sep;
     return lines.some((name) => {
-      if (!name || name.startsWith("#") || name.includes("/") || name.includes("\\\\") || name === "." || name === "..") return false;
+      if (!name || name.startsWith("#") || name.includes("/") || name.includes("\\") || name === "." || name === "..") return false;
       const segmentPath = path.resolve(session.dir, name);
       if (!segmentPath.startsWith(root)) return false;
       const stat = fs.statSync(segmentPath);
