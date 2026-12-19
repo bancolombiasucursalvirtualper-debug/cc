@@ -93,16 +93,28 @@ function parseInputHeaders(value) {
 
 function classifyFfmpegError(value) {
   const message = String(value || "").toLowerCase();
+  if (/option .* not found|unrecognized option|error splitting the argument list/.test(message)) return "FFMPEG_OPTION_UNSUPPORTED";
   if (/http error 401|401 unauthorized|http error 403|403 forbidden/.test(message)) return "UPSTREAM_HTTP_403";
   if (/http error 404|404 not found/.test(message)) return "UPSTREAM_HTTP_404";
   if (/http error 429|429 too many/.test(message)) return "UPSTREAM_HTTP_429";
+  if (/http error 4\d\d|server returned 4\d\d/.test(message)) return "UPSTREAM_HTTP_4XX";
   if (/http error 5\d\d|server returned 5\d\d/.test(message)) return "UPSTREAM_HTTP_5XX";
   if (/connection refused/.test(message)) return "UPSTREAM_CONNECTION_REFUSED";
   if (/timed out|timeout/.test(message)) return "UPSTREAM_TIMEOUT";
   if (/could not resolve|name or service not known/.test(message)) return "UPSTREAM_DNS_ERROR";
-  if (/invalid data found|could not find codec parameters|matches no streams/.test(message)) return "UNSUPPORTED_OR_INVALID_MEDIA";
+  if (/invalid data found|could not find codec parameters|matches no streams|does not contain any stream/.test(message)) return "UNSUPPORTED_OR_INVALID_MEDIA";
   if (/permission denied|access denied/.test(message)) return "UPSTREAM_ACCESS_DENIED";
   return "FFMPEG_INPUT_ERROR";
+}
+
+function safeFfmpegDiagnostic(value, target) {
+  let message = String(value || "").replace(/[\r\n]+/g, " ").trim();
+  if (target) message = message.split(target).join("[source]");
+  message = message.replace(/https?:\/\/\S+/gi, "[url]");
+  message = message.replace(/\bBearer\s+\S+/gi, "Bearer [redacted]");
+  message = message.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[host]");
+  message = message.replace(/[?&](?:token|key|auth|sig|signature|expires|password)=[^&\s]+/gi, "[secret]");
+  return message.slice(0, 220);
 }
 
 async function readJsonBody(req, maxBytes = 65536) {
@@ -193,14 +205,20 @@ function spawnFf(sid) {
   s.lastError = null;
   s.lastLoggedError = null;
 
+  let stderrBuffer = "";
   ff.stderr.on("data", (data) => {
-    // Guardar solo una categoría de error: nunca registrar URLs, query strings ni tokens.
-    const message = data.toString();
-    if (/error|failed|invalid|unable|403|404|429|timed out|refused|denied/i.test(message)) {
-      s.lastError = classifyFfmpegError(message);
-      if (s.lastLoggedError !== s.lastError) {
-        s.lastLoggedError = s.lastError;
-        console.warn("[ffmpeg] " + sid + " " + s.lastError);
+    stderrBuffer += data.toString();
+    const lines = stderrBuffer.split(/\r?\n/);
+    stderrBuffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!/error|failed|invalid|unable|forbidden|http error|option .* not found|unrecognized option|codec parameters|no streams|timed out|refused|denied/i.test(line)) continue;
+      const category = classifyFfmpegError(line);
+      const diagnostic = safeFfmpegDiagnostic(line, s.target);
+      s.lastError = category;
+      s.lastErrorDetail = diagnostic;
+      if (s.lastLoggedError !== category + ":" + diagnostic) {
+        s.lastLoggedError = category + ":" + diagnostic;
+        console.warn("[ffmpeg] " + sid + " " + category + " detail=" + diagnostic);
       }
     }
   });
@@ -484,7 +502,14 @@ const server = http.createServer(async (req, res) => {
     const out = [...sessions].map(([sid, x]) => {
       let upstreamHost = "unknown";
       try { upstreamHost = new URL(x.target).hostname; } catch {}
-      return { sid, upstreamHost, restarts: x.restarts || 0, error: x.lastError || null };
+      return {
+        sid,
+        upstreamHost,
+        restarts: x.restarts || 0,
+        error: x.lastError || null,
+        detail: x.lastErrorDetail || null,
+        hasFreshSegment: playlistHasFreshSegment(x),
+      };
     });
     res.writeHead(200, { ...CORS, "content-type": "application/json" });
     res.end(JSON.stringify(out, null, 2));
