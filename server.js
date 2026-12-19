@@ -224,24 +224,59 @@ function spawnFf(sid) {
   });
 }
 
+
+function playlistHasFreshSegment(session, maxAgeMs = 20000) {
+  try {
+    const playlistPath = path.join(session.dir, "live.m3u8");
+    if (!fs.existsSync(playlistPath)) return false;
+    const manifest = fs.readFileSync(playlistPath, "utf8");
+    const lines = manifest.split(/\\r?\\n/).map((line) => line.trim());
+    if (lines[0] !== "#EXTM3U" || !lines.some((line) => line.startsWith("#EXTINF:"))) return false;
+    const now = Date.now();
+    const root = path.resolve(session.dir) + path.sep;
+    return lines.some((name) => {
+      if (!name || name.startsWith("#") || name.includes("/") || name.includes("\\\\") || name === "." || name === "..") return false;
+      const segmentPath = path.resolve(session.dir, name);
+      if (!segmentPath.startsWith(root)) return false;
+      const stat = fs.statSync(segmentPath);
+      return stat.isFile() && stat.size > 0 && now - stat.mtimeMs <= maxAgeMs;
+    });
+  } catch {
+    return false;
+  }
+}
+
 function startSession(target, headers = {}) {
   const targetKey = target + "\\n" + (headers.userAgent || "") + "\\n" + (headers.referer || "");
   const existing = byTarget.get(targetKey);
   if (existing && sessions.has(existing)) {
     const current = sessions.get(existing);
-    if (!current.failed) {
+    const ageMs = Date.now() - (current.startedAt || 0);
+
+    // Compartir solo una sesión que ya esté transmitiendo segmentos recientes.
+    // Durante el arranque se permite compartirla hasta el mismo límite que espera /start.
+    const readyAndFresh = current.ready && playlistHasFreshSegment(current);
+    const stillStarting = !current.ready && !current.failed && !current.closed &&
+      current.ffmpeg && ageMs < 33000;
+
+    if (readyAndFresh || stillStarting) {
       current.lastAccess = Date.now();
       return existing;
     }
+
+    // Sesión detenida, colgada o sin segmentos nuevos: descartarla antes de reintentar.
+    console.warn(`[session] reemplazando sesión obsoleta ${existing}; lista_fresca=${readyAndFresh}; edad_ms=${ageMs}`);
     cleanup(existing);
   }
 
   const sid = randomUUID();
   const dir = path.join(TMPDIR, `hls_${sid}`);
   fs.mkdirSync(dir, { recursive: true });
+  const now = Date.now();
   sessions.set(sid, {
     dir, target, targetKey, headers,
-    lastAccess: Date.now(), closed: false, failed: false, restarts: 0,
+    startedAt: now, lastAccess: now,
+    closed: false, failed: false, ready: false, restarts: 0,
   });
   byTarget.set(targetKey, sid);
   spawnFf(sid);
@@ -273,7 +308,7 @@ function waitForPlaylist(filePath, timeout = 30000, session = null) {
     const start = Date.now();
     const dir = path.dirname(filePath);
     const check = () => {
-      if (session && session.failed) {
+      if (session && (session.failed || session.closed)) {
         return reject(new Error(session.lastError || "FFMPEG_SOURCE_FAILED"));
       }
       try {
@@ -354,6 +389,7 @@ const server = http.createServer(async (req, res) => {
       const session = sessions.get(sid);
       if (!session) throw new Error("Sesión de retransmisión no disponible");
       await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
+      session.ready = true;
       res.writeHead(302, { ...CORS, location: `/hls/${sid}/live.m3u8` });
       res.end();
     } catch {
@@ -415,7 +451,11 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         await waitForPlaylist(path.join(session.dir, "live.m3u8"), 35000, session);
-      } catch {
+        session.ready = true;
+      } catch (error) {
+        const reason = session.lastError || (error && error.message) || "HLS_NOT_READY";
+        console.warn(`[session] ${sid} no produjo HLS; causa=${reason}; se descarta para el próximo intento`);
+        cleanup(sid);
         res.writeHead(502, { ...CORS, "content-type": "application/json" });
         res.end(JSON.stringify({ error: "La fuente no entregó una lista HLS con segmentos reproducibles" }));
         return;
